@@ -104,12 +104,9 @@ export abstract class AbstractPromptBuffer<T> {
     this._resetDataReadyPromise();
 
     // Setup cleanup complete promise
-    let cleanupResolve: ((value: unknown) => void) | undefined;
-    const cleanupPromise = new Promise<unknown>((resolve) => {
-      cleanupResolve = resolve;
-    });
-    this.cleanupCompletePromise = cleanupPromise;
-    this.resolveCleanupComplete = cleanupResolve!;
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    this.cleanupCompletePromise = promise;
+    this.resolveCleanupComplete = resolve;
 
     // Initialize other properties
     this.abortSignal = undefined;
@@ -125,12 +122,9 @@ export abstract class AbstractPromptBuffer<T> {
     }
 
     // Create new promise for next wait
-    let resolve: ((value: DataReadyResult) => void) | undefined;
-    const promise = new Promise<DataReadyResult>((res) => {
-      resolve = res;
-    });
+    const { promise, resolve } = Promise.withResolvers<DataReadyResult>();
     this.dataReadyPromise = promise;
-    this.resolveDataReady = resolve!;
+    this.resolveDataReady = resolve;
   }
 
   private _validateAndCoercePrompts(
@@ -320,19 +314,13 @@ export abstract class AbstractPromptBuffer<T> {
   }
 
   dispose(): void {
-    // If generator running, trigger cleanup via .return()
-    if (this.generator && this.lifecycleState === "active") {
-      // Transition state immediately
-      this.lifecycleState = "aborted";
-      // Resolve dataReadyPromise to wake up generator
-      if (this.resolveDataReady) {
-        this.resolveDataReady(new PromptBufferAbortError(this.abortSignal?.reason));
-        this.resolveDataReady = null;
-      }
+    // Always call performCleanup() - it's idempotent and handles state transition
+    // If generator running, .return() will call it again in finally block (safely idempotent)
+    this.performCleanup();
+
+    // If generator running, trigger its finally block
+    if (this.generator) {
       this.generator.return(undefined as any);
-    } else {
-      // Iterator never started or already terminated
-      this.performCleanup();
     }
   }
 
@@ -363,9 +351,7 @@ export abstract class AbstractPromptBuffer<T> {
     // Register abort event listener
     if (signal) {
       if (signal.aborted) {
-        // Pre-aborted: immediately trigger cleanup
-        // Transition state immediately
-        this.lifecycleState = "aborted";
+        // Pre-aborted: immediately trigger cleanup - let performCleanup() handle state transition
         // Resolve dataReadyPromise to wake up generator
         if (this.resolveDataReady) {
           this.resolveDataReady(new PromptBufferAbortError(signal.reason));
@@ -378,12 +364,8 @@ export abstract class AbstractPromptBuffer<T> {
           }
         });
       } else {
-        // Register listener for future abort
+        // Register listener for future abort - let performCleanup() handle state transition
         this.abortListener = () => {
-          // Transition state immediately
-          if (this.lifecycleState === "active") {
-            this.lifecycleState = "aborted";
-          }
           // Resolve dataReadyPromise to wake up generator
           if (this.resolveDataReady) {
             this.resolveDataReady(new PromptBufferAbortError(this.abortSignal?.reason));
@@ -409,11 +391,7 @@ export abstract class AbstractPromptBuffer<T> {
     return {
       next: () => this.generator!.next(),
       return: (value?: any) => {
-        // Transition state immediately
-        if (self.lifecycleState === "active") {
-          self.lifecycleState = "aborted";
-        }
-        // Resolve dataReadyPromise to wake up generator
+        // Resolve dataReadyPromise to wake up generator - let performCleanup() handle state transition
         if (self.resolveDataReady) {
           self.resolveDataReady(new PromptBufferAbortError(self.abortSignal?.reason));
           self.resolveDataReady = null;
