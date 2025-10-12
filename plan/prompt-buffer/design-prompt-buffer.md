@@ -2,6 +2,8 @@
 
 ## Open Items
 
+**[REVIEW DOCUMENT: See plan/prompt-buffer/reviews/architecture-reviewer-20251011.md for detailed analysis, trade-offs, and recommendations]**
+
 - none
 
 ## Pending Requirements Updates
@@ -10,22 +12,17 @@
 
 ## Spikes
 
-- none
+- `plan/prompt-buffer/spikes/spike-generator-return-behavior.md` - Empirical testing of async generator `.return()` and `.throw()` behavior (v2-v5 tests), revealed queued termination and code execution after await, led to manual AsyncIterator decision
 
 ## Decisions Made
 
-- none
+- **Manual AsyncIterator Implementation** (2025-10-11): Use manual AsyncIterator implementation instead of async generator function. Rationale: Spike `spike-generator-return-behavior.md` revealed generators hide complex behavior (queued termination via `.return()`, code execution continues after await points even during cleanup). Manual implementation provides direct control over `return()` and `throw()` methods, simpler state management with explicit loop control, and single cleanup path without generator suspension point complications.
 
 ## Research and References
 
-**SDK Patterns:** `plan/research/ref-sdk-patterns.md`
-
-- Confirms AsyncIterable contract and SDK behavior with async generators
-- ClaudeSession provides formatOutput function to create SDK message structure
-
-**Requirements Specification:** `plan/prompt-buffer/requirements-prompt-buffer.md`
-
-- See requirements specification for complete objective, scope, assumptions, dependencies, and success criteria
+**Prompt Buffer Requirements Specification:** `plan/prompt-buffer/requirements-prompt-buffer.md` (this component)
+**ClaudeSession Design Specification:** `plan/claude-session/design-claude-session.md` (parent component)
+**SDK Patterns:** `plan/claude-session/research/ref-sdk-patterns.md`
 
 ---
 
@@ -33,23 +30,35 @@
 
 ## Objective
 
-Design a generic PromptBuffer component that safely manages concurrent user prompt inputs and delivers them to consumers via AsyncIterator interface. The design implements two concrete classes (`BatchedPromptBuffer<T>` and `SerialPromptBuffer<T>`) extending from `AbstractPromptBuffer<T>` base class, using async generator pattern for AsyncIterator implementation. The component is consumer-agnostic, using a configurable `formatOutput` function to transform concatenated prompt strings into any output format. The design ensures conversational coherence through synchronous yield processing, comprehensive error handling with structured error classes, and complete lifecycle management including abort handling and resource cleanup. A reference implementation demonstrates integration with the Claude Code TypeScript SDK.
+Design a generic PromptBuffer component that safely manages concurrent user prompt inputs and delivers them to consumers via AsyncIterator interface. The design implements a single `PromptBuffer<T>` class with two operational modes (batch and serial) configured via discriminated union types, using manual AsyncIterator implementation for direct control over termination behavior. The component is consumer-agnostic, using a configurable `formatOutput` function to transform concatenated prompt strings into any output format. The design ensures conversational coherence through synchronous yield processing, comprehensive error handling with structured error classes, and complete lifecycle management including abort handling and resource cleanup. A reference implementation demonstrates integration with the Claude Code TypeScript SDK.
+
+## Dependencies
+
+- **TypeScript**: ES2024 lib support required for `Promise.withResolvers()`
+- **Runtime**: Node.js with ES2022+ (async/await, async iterators)
+
+## Technical Assumptions
+
+- **Single consumer**: One consumer iterates via `[Symbol.asyncIterator]()`. Multiple calls throw `PromptBufferStateError`.
+- **AsyncIterator termination**: Consumer calls `.return()` method (explicit or via `break` in `for await`) to trigger cleanup. Manual iterator implementation provides immediate cleanup control.
+- **Promise resolution**: `dataReadyPromise` waiters must be resolved with error on abort to wake any pending `onDataAvailable()` calls.
+- **Synchronous execution**: JavaScript single-threaded execution prevents race conditions in synchronous methods (`addPrompt`, `_processYield`).
+- **Error propagation**: Errors in `formatOutput` or `onYield` propagate to iterator consumer, transition to terminated state, cleanup runs once.
 
 ## Architecture Approach
 
-**Generic Design with Template Method**: Generic type parameter `T` represents the output format. Shared logic consolidated in `AbstractPromptBuffer<T>` base class. Concrete classes `BatchedPromptBuffer<T>` and `SerialPromptBuffer<T>` override output validation and yield processing. Consumer provides `formatOutput: (content: string) => T` function to define output format.
+**Generic Design with Mode Configuration**: Generic type parameter `T` represents the output format. Single `PromptBuffer<T>` class supports two operational modes (batch and serial) via discriminated union configuration types (`SerialConfig<T>` | `BatchConfig<T>`). Mode-specific logic handled via private methods. Consumer provides `formatOutput: (content: string) => T` function to define output format.
 
 **Key Architectural Decisions:**
 
 1. **Single-location buffer mutation and promise lifecycle**: ONLY `_addToBuffer()` mutates the buffer and resets the promise (plus initial setup in constructor), and only on empty → non-empty transition.
-2. **Synchronous public mutators and abstract methods**: `addPrompt()`, `_addToBuffer()`, and `_processYield()` must be synchronous. JavaScript single-threaded execution prevents interleaving and ensures buffer consistency when onYield throws.
-3. **Async generator**: Simplifies AsyncIterator protocol, handles cleanup automatically via `finally` blocks
+2. **Synchronous public mutators and mode-specific methods**: `addPrompt()`, `_addToBuffer()`, `_processBatchYield()`, and `_processSerialYield()` must be synchronous. JavaScript single-threaded execution prevents interleaving and ensures buffer consistency when onYield throws.
+3. **Manual AsyncIterator with FIFO Queue**: Implement AsyncIterator interface directly by returning object with `next()`, `return()`, and `throw()` methods. Pending `next()` calls queued in FIFO order and processed by `_processNextQueue()` worker. Provides direct control over termination, guaranteed FIFO ordering for concurrent consumers, and simpler state management without generator suspension points.
 4. **Generic output type**: Component is generic over `T`, specified by consumer via `formatOutput` function. PromptBuffer manages strings internally, transforms only at yield time. Enables reuse with any consumer (SDK, custom formats, etc.)
 5. **Promise with stored resolvers**: Internal data availability signaling uses promise with resolvers stored in class properties, same instance for all concurrent callers
-6. **Single cleanup path**: performCleanup() is the only method that transitions to "aborted" state. Event listeners and external triggers call generator.return() which executes performCleanup() in the finally block.
-7. **Defensive, idempotent cleanup**: performCleanup() checks all nullable properties before use, safe to call multiple times or in any state (pre-started generator, post-termination, etc.)
-8. **Yield recovery cache**: Cache original PromptBufferItem[] before buffer mutation in `_processYield()`. restoreLastYield() detects if cached items are still in buffer (already restored) or missing (need restoration) by comparing IDs. Each new yield replaces cache. This enables interruption recovery while maintaining idempotent behavior for repeated restoration calls.
-9. **Prescriptive code patterns**: This design provides exact code for critical sections due to intricate async coordination (generator, promises, abort signals). Implementation MUST start with the exact patterns shown. If tests reveal issues, adjust the implementation and update this design—working code takes precedence over original design.
+6. **Single cleanup execution**: Each trigger checks `lifecycleState` before calling `performCleanup()`. Once `performCleanup()` transitions state to aborted/terminated, subsequent triggers skip cleanup. No reliance on idempotency - cleanup called exactly once.
+7. **Yield recovery cache**: Cache original PromptBufferItem[] before buffer mutation in mode-specific yield methods (`_processBatchYield()` or `_processSerialYield()`). Each yield resets `_lastYieldRestored` flag to false and updates cache. restoreLastYield() checks flag for idempotency - if true, returns immediately without re-restoring. This enables interruption recovery while maintaining idempotent behavior for repeated restoration calls.
+8. **Prescriptive code patterns**: This design provides exact code for critical sections due to intricate async coordination (iterators, promises, abort signals). Implementation MUST start with the exact patterns shown. If tests reveal issues, adjust the implementation and update this design—working code takes precedence over original design.
 
 ## API Reference
 
@@ -59,7 +68,7 @@ Design a generic PromptBuffer component that safely manages concurrent user prom
 // Buffer item structure
 type PromptBufferItem = {
   prompt: string;
-  id: string;
+  id?: string;
 };
 
 // Buffer contents type
@@ -88,30 +97,37 @@ interface Logger {
 ### Config Types
 
 ```typescript
-interface AbstractPromptBufferConfig<T> {
+type SerialConfig<T> = {
+  mode: "serial";
   formatOutput: (content: string) => T;
   maxOutputLength: number;
   maxBufferLength: number;
   logger?: Logger;
   onYield?: (args: onYieldArgs<T>) => void;
-}
+};
 
-interface BatchedPromptBufferConfig<T> extends AbstractPromptBufferConfig<T> {
+type BatchConfig<T> = {
+  mode: "batch";
   separator: string;
-}
+  formatOutput: (content: string) => T;
+  maxOutputLength: number;
+  maxBufferLength: number;
+  logger?: Logger;
+  onYield?: (args: onYieldArgs<T>) => void;
+};
 
-type SerialPromptBufferConfig<T> = AbstractPromptBufferConfig<T>;
+type PromptBufferConfig<T> = SerialConfig<T> | BatchConfig<T>;
 ```
 
-### AbstractPromptBuffer
+### PromptBuffer
 
 ```typescript
-abstract class AbstractPromptBuffer<T> {
-  constructor(config: AbstractPromptBufferConfig<T>);
+class PromptBuffer<T> {
+  constructor(config: PromptBufferConfig<T>);
 
   // Public methods
-  addPrompt(prompt: string, id: string | number): void;
-  addPrompts(prompts: Array<{ prompt: string; id: string | number }>): void;
+  addPrompt(item: PromptBufferItem): void;
+  addPrompts(items: PromptBufferItem[]): void;
   getBufferContents(): PromptBufferContents;
   getBufferLength(): number;
   clearBuffer(): PromptBufferContents;
@@ -121,40 +137,6 @@ abstract class AbstractPromptBuffer<T> {
   dispose(): void;
   onCleanupComplete(): Promise<unknown>;
   [Symbol.asyncIterator](signal?: AbortSignal): AsyncIterator<T>;
-
-  // Protected methods (base class implementation)
-  protected _addToBuffer(
-    data: PromptBufferItem[],
-    operation: "push" | "unshift"
-  ): void; // MUST BE SYNCHRONOUS
-
-  // Private methods (base class implementation)
-  private _validateAndCoercePrompts(
-    prompts: Array<{ prompt: string; id: string | number }>
-  ): PromptBufferItem[];
-
-  // Abstract methods (implemented by concrete classes)
-  protected abstract _validateOutputLimit(data: PromptBufferItem[]): void; // MUST BE SYNCHRONOUS
-  protected abstract _processYield(): T; // MUST BE SYNCHRONOUS (returns formatted output for yielding)
-}
-```
-
-### BatchedPromptBuffer
-
-```typescript
-class BatchedPromptBuffer<T> extends AbstractPromptBuffer<T> {
-  constructor(config: BatchedPromptBufferConfig<T>);
-
-  // Protected methods
-  protected _calculateBatchedLength(): number;
-}
-```
-
-### SerialPromptBuffer
-
-```typescript
-class SerialPromptBuffer<T> extends AbstractPromptBuffer<T> {
-  constructor(config: SerialPromptBufferConfig<T>);
 }
 ```
 
@@ -189,111 +171,6 @@ class PromptBufferAbortError extends Error {
 }
 ```
 
-## Reference Implementation: Claude Code SDK Integration
-
-This section demonstrates how ClaudeSession integrates PromptBuffer with the Claude Code TypeScript SDK.
-
-### SDK Message Type
-
-```typescript
-// Claude Code SDK message structure (defined by SDK, validated via ref-sdk-patterns.md)
-type SDKUserMessage = {
-  type: "user";
-  message: {
-    role: "user";
-    content: string;
-  };
-};
-```
-
-### ClaudeSession Usage
-
-**BatchedPromptBuffer with SDK:**
-
-```typescript
-import { BatchedPromptBuffer } from "./prompt-buffer";
-import type { SDKUserMessage } from "@anthropic-ai/sdk";
-
-// ClaudeSession creates buffer with SDK-specific formatOutput
-const buffer = new BatchedPromptBuffer<SDKUserMessage>({
-  formatOutput: (content: string): SDKUserMessage => ({
-    type: "user",
-    message: {
-      role: "user",
-      content,
-    },
-  }),
-  separator: "\n\n---\n\n",
-  maxOutputLength: 400000,
-  maxBufferLength: 100,
-  logger: this.logger,
-  onYield: ({ output, items }) => {
-    this.logger.debug("Yielding to SDK", {
-      itemCount: items.length,
-      messageType: output.type,
-    });
-  },
-});
-
-// Add prompts
-buffer.addPrompt("What is TypeScript?", "prompt-1");
-buffer.addPrompt("Explain generics", "prompt-2");
-
-// Consume via SDK
-const response = await this.sdk.query({
-  prompts: buffer,
-  abortSignal: this.abortController.signal,
-});
-```
-
-**SerialPromptBuffer for testing:**
-
-```typescript
-// Test scenario: deterministic prompt delivery
-const testBuffer = new SerialPromptBuffer<SDKUserMessage>({
-  formatOutput: (content: string): SDKUserMessage => ({
-    type: "user",
-    message: {
-      role: "user",
-      content,
-    },
-  }),
-  maxOutputLength: 400000,
-  maxBufferLength: 10,
-});
-
-// Each prompt yields separately
-testBuffer.addPrompt("First prompt", 1);
-testBuffer.addPrompt("Second prompt", 2);
-
-for await (const message of testBuffer) {
-  // message: SDKUserMessage
-  console.log(message.message.content); // "First prompt", then "Second prompt"
-}
-```
-
-**Alternative Consumer Example:**
-
-```typescript
-// Non-SDK consumer: custom message format
-type CustomMessage = {
-  timestamp: number;
-  text: string;
-  metadata: { source: string };
-};
-
-const customBuffer = new BatchedPromptBuffer<CustomMessage>({
-  formatOutput: (content: string): CustomMessage => ({
-    timestamp: Date.now(),
-    text: content,
-    metadata: { source: "user-input" },
-  }),
-  separator: " ",
-  maxOutputLength: 1000,
-  maxBufferLength: 50,
-});
-```
-
 ## Data Model / Core State Definition
 
 ### Internal State
@@ -301,9 +178,9 @@ const customBuffer = new BatchedPromptBuffer<CustomMessage>({
 The component maintains in-memory state only (no persistence):
 
 ```typescript
-// Internal state structure (AbstractPromptBuffer)
+// Internal state structure (PromptBuffer)
 protected readonly _buffer: PromptBufferContents;  // FIFO queue, preserved on abort/termination
-protected readonly config: Readonly<AbstractPromptBufferConfig<T>>;  // Immutable configuration
+protected readonly config: Readonly<PromptBufferConfig<T>>;  // Immutable configuration
 protected readonly formatOutput: (content: string) => T;  // Transform function for output format
 protected readonly logger: Logger;  // Logger instance (no-op if not provided in config)
 protected readonly onYield?: (args: onYieldArgs<T>) => void;  // Callback invoked after transformation, before yield
@@ -313,13 +190,16 @@ protected lifecycleState: PromptBufferState;  // Current state
 protected abortSignal?: AbortSignal;  // Abort state reference
 protected abortListener?: () => void;  // Abort listener reference for cleanup
 protected terminationError?: Error;  // Termination error
+protected returnValue?: any;  // Value passed to return() for consistent final results
 
-// Generator control
-private _generatorStarted: boolean;  // Prevents multiple iterator initialization
-private generator: AsyncGenerator<T> | null;  // Stored for abort/termination control
+// Iterator control
+private _iteratorStarted: boolean;  // Prevents multiple iterator initialization
+private yieldResolverQueue: Array<(value: IteratorResult<T>) => void>;  // FIFO queue of resolvers for pending next() calls
+private processingQueue: boolean;  // Prevents concurrent queue processing
 
 // Yield recovery cache
 private lastYieldCache: PromptBufferContents | null;  // Cached items from last yield for restoration, null if nothing yielded yet
+private _lastYieldRestored: boolean;  // Flag indicating if lastYieldCache has been restored (reset on each new yield)
 
 // Promise management for data availability (internal - never rejects)
 private dataReadyPromise: Promise<DataReadyResult> | null;  // Resolves with true (data available) or Error (abort/termination)
@@ -336,50 +216,46 @@ private resolveCleanupComplete: ((value: unknown) => void) | null;
 
 **Critical Requirements:**
 
-- **Resolve-based promise pattern (HARD RULE):** dataReadyPromise NEVER rejects - it resolves with `true` (data available) or `Error` (abort/termination). This prevents the generator's catch block from triggering on clean aborts, which would incorrectly transition to "terminated" state. The catch block is only for real execution errors (onYield throws, processing fails).
+- **Resolve-based promise pattern (HARD RULE):** dataReadyPromise NEVER rejects - it resolves with `true` (data available) or `Error` (abort/termination). This simplifies iterator.next() error handling - check if result is Error to determine termination.
 - **Single-location buffer mutation and promise lifecycle (HARD RULE):** ONLY `_addToBuffer()` mutates the buffer and calls `_resetDataReadyPromise()` (plus initial setup in constructor). `_addToBuffer()` captures wasEmpty BEFORE mutation, validates capacity and output limits, mutates buffer, then ONLY resets promise on empty → non-empty transition. This single-location pattern prevents race conditions and memory leaks from orphaned promises.
 - **Split promise strategy:** Internal dataReadyPromise (never rejects) vs external onDataAvailable() (rejects on error). onDataAvailable() wraps the internal promise and transforms Error results into rejections for idiomatic external API.
-- **Generator loop structure:** while condition must check both lifecycleState and signal to ensure clean shutdown, await dataReadyPromise then check if result is Error to break cleanly without throwing
-- **Generator instance storage:** Enables external abort control via .return() and error injection via .throw()
-- **Synchronous yield processing:** `_processYield()` must be synchronous (no await/yield). Prevents buffer corruption if onYield callback throws - buffer must remain unchanged on error.
-- **Idempotent cleanup:** performCleanup() must be safe to call multiple times - all nullable properties checked before use, safe to call in any state (pre-started generator, post-termination, etc.)
+- **Iterator.next() structure:** Check lifecycleState and signal, await dataReadyPromise, check if result is Error to determine termination, process and return value
+- **Synchronous yield processing:** Mode-specific yield methods (`_processBatchYield()` and `_processSerialYield()`) must be synchronous (no await/yield). Prevents buffer corruption if onYield callback throws - buffer must remain unchanged on error.
+- **Single cleanup execution:** All termination triggers check `lifecycleState` before calling `performCleanup()`. Once state transitions, subsequent calls skip cleanup.
 
 ### Lifecycle States and State Transitions
 
 **State Machine:**
 
 - `active` → [`aborted` | `terminated`] (one-way)
-- `_generatorStarted` flag prevents multiple iterator initialization
-- All abort transitions go through performCleanup()
-- All termination transitions go through generator catch block
+- `_iteratorCreated` flag prevents multiple iterator initialization
+- All transitions go through performCleanup() with state check
 
 **State Transitions:**
 
-| From State | Generator | Trigger                    | To State   | Location                       |
-| ---------- | --------- | -------------------------- | ---------- | ------------------------------ |
-| (initial)  | null      | Constructor completes      | active     | Constructor                    |
-| active     | null      | `[Symbol.asyncIterator]()` | active     | [Symbol.asyncIterator]()       |
-| active     | running   | AbortSignal fires          | aborted    | performCleanup()               |
-| active     | running   | `generator.return()`       | aborted    | performCleanup()               |
-| active     | running   | `dispose()`                | aborted    | dispose() → generator.return() |
-| active     | null      | `dispose()`                | aborted    | dispose() → performCleanup()   |
-| active     | running   | onYield throws             | terminated | Generator catch block          |
-| active     | running   | SDK error during yield     | terminated | Generator catch block          |
-| active     | running   | `generator.throw()`        | terminated | Generator catch block          |
-| aborted    | null      | `dispose()`                | aborted    | dispose() (idempotent)         |
-| terminated | null      | `dispose()`                | terminated | dispose() (idempotent)         |
+| From State | Trigger                    | To State   | Action                              | Location                 |
+| ---------- | -------------------------- | ---------- | ----------------------------------- | ------------------------ |
+| (initial)  | Constructor completes      | active     | Initialize properties               | Constructor              |
+| active     | `[Symbol.asyncIterator]()` | active     | Return iterator object              | [Symbol.asyncIterator]() |
+| active     | AbortSignal fires          | aborted    | performCleanup('aborted')           | Abort listener           |
+| active     | `iterator.return()`        | aborted    | performCleanup('aborted')           | iterator.return()        |
+| active     | `dispose()`                | aborted    | performCleanup('aborted')           | dispose()                |
+| active     | Error in iterator.next()   | terminated | performCleanup('terminated')        | iterator.next() catch    |
+| active     | `iterator.throw()`         | terminated | performCleanup('terminated'), throw | iterator.throw()         |
+| aborted    | `dispose()`                | aborted    | No-op (state check skips cleanup)   | dispose()                |
+| terminated | `dispose()`                | terminated | No-op (state check skips cleanup)   | dispose()                |
 
 **Blocked Operations (throw PromptBufferStateError):**
 
-| State      | Generator | Operation                  | Location                       |
-| ---------- | --------- | -------------------------- | ------------------------------ |
-| active     | running   | `[Symbol.asyncIterator]()` | [Symbol.asyncIterator]() check |
-| aborted    | null      | `[Symbol.asyncIterator]()` | [Symbol.asyncIterator]() check |
-| terminated | null      | `[Symbol.asyncIterator]()` | [Symbol.asyncIterator]() check |
-| aborted    | null      | `addPrompt()`              | addPrompt() check              |
-| terminated | null      | `addPrompt()`              | addPrompt() check              |
-| aborted    | null      | `onDataAvailable()`        | onDataAvailable() check        |
-| terminated | null      | `onDataAvailable()`        | onDataAvailable() check        |
+| State                        | Operation                  | Location                       |
+| ---------------------------- | -------------------------- | ------------------------------ |
+| active (and iterator exists) | `[Symbol.asyncIterator]()` | [Symbol.asyncIterator]() check |
+| aborted                      | `[Symbol.asyncIterator]()` | [Symbol.asyncIterator]() check |
+| terminated                   | `[Symbol.asyncIterator]()` | [Symbol.asyncIterator]() check |
+| aborted                      | `addPrompt()`              | addPrompt() check              |
+| terminated                   | `addPrompt()`              | addPrompt() check              |
+| aborted                      | `onDataAvailable()`        | onDataAvailable() check        |
+| terminated                   | `onDataAvailable()`        | onDataAvailable() check        |
 
 **Error Handling (No State Change):**
 
@@ -391,28 +267,28 @@ Validation errors (PromptBufferValidationError, PromptBufferCapacityError, Promp
 
 **Edge Cases:**
 
-- `generator.throw()` on terminated generator: JavaScript throws TypeError (cannot throw on completed generator) - not a state transition
-- `performCleanup()` throws: Prevented by defensive null checks and idempotent design
+- `iterator.throw()` on terminated iterator: Error propagates to caller
+- `performCleanup()` with state check: Subsequent calls skip cleanup (state already aborted/terminated)
 
 ### Resource Cleanup Matrix
 
-All resources must be properly cleaned up on abort or termination. The cleanup logic is centralized in `performCleanup()` which executes in the generator's finally block. The table below lists all resources requiring cleanup. See `performCleanup()` method implementation for execution order and code.
+All resources must be properly cleaned up on abort or termination. The cleanup logic is centralized in `performCleanup()` which is called by all termination triggers after checking `lifecycleState`. The table below lists all resources requiring cleanup. See `performCleanup()` method implementation for execution order and code.
 
-| Resource                 | Terminal State      | Cleanup Action                                                                         | Purpose                                                                                    |
-| ------------------------ | ------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `abortListener`          | aborted, terminated | `abortSignal.removeEventListener('abort', abortListener)`; `abortListener = undefined` | Prevent memory leaks from dangling event listeners                                         |
-| `abortSignal`            | aborted, terminated | `abortSignal = undefined`                                                              | Release signal reference for garbage collection                                            |
-| `dataReadyPromise`       | aborted, terminated | `resolveDataReady(error)`                                                              | Wake any waiting callers by resolving with Error (prevents hanging waiters, never rejects) |
-| `resolveDataReady`       | aborted, terminated | `resolveDataReady = null`                                                              | Prevent stale resolver calls after cleanup                                                 |
-| `cleanupCompletePromise` | aborted, terminated | `resolveCleanupComplete(signal.reason \|\| terminationError)`                          | Notify external observers that cleanup finished                                            |
-| `resolveCleanupComplete` | aborted, terminated | `resolveCleanupComplete = null`                                                        | Prevent stale resolver calls after cleanup completes                                       |
-| `lifecycleState`         | active → aborted    | Set to `'aborted'` if still active when cleanup runs                                   | Ensure final state is correct for `.return()` without abort listener                       |
-| `generator`              | aborted, terminated | `generator = null`                                                                     | Release generator reference for garbage collection                                         |
-| `_buffer`                | aborted, terminated | **PRESERVED** - no cleanup                                                             | Buffer contents maintained for inspection after termination                                |
+| Resource                 | Terminal State              | Cleanup Action                                                                         | Purpose                                                                                                 |
+| ------------------------ | --------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `abortListener`          | aborted, terminated         | `abortSignal.removeEventListener('abort', abortListener)`; `abortListener = undefined` | Prevent memory leaks from dangling event listeners                                                      |
+| `abortSignal`            | aborted, terminated         | `abortSignal = undefined`                                                              | Release signal reference for garbage collection                                                         |
+| `yieldResolverQueue`     | aborted, terminated         | Resolve all pending items with `{done: true, value: returnValue}`                      | Wake all waiting next() callers with consistent final state                                             |
+| `dataReadyPromise`       | aborted, terminated         | `resolveDataReady(error)`                                                              | Wake any waiting \_processNextQueue() by resolving with Error (prevents hanging waiters, never rejects) |
+| `resolveDataReady`       | aborted, terminated         | `resolveDataReady = null`                                                              | Prevent stale resolver calls after cleanup                                                              |
+| `cleanupCompletePromise` | aborted, terminated         | `resolveCleanupComplete(terminationError \|\| returnValue)`                            | Notify external observers that cleanup finished                                                         |
+| `resolveCleanupComplete` | aborted, terminated         | `resolveCleanupComplete = null`                                                        | Prevent stale resolver calls after cleanup completes                                                    |
+| `lifecycleState`         | active → aborted/terminated | Transition to `'aborted'` or `'terminated'`                                            | Prevent duplicate cleanup calls                                                                         |
+| `_buffer`                | aborted, terminated         | **PRESERVED** - no cleanup                                                             | Buffer contents maintained for inspection after termination                                             |
 
 ### `Constructor`
 
-**Signature:** `constructor(config: AbstractPromptBufferConfig)` (or `BatchedPromptBufferConfig` / `SerialPromptBufferConfig`)
+**Signature:** `constructor(config: PromptBufferConfig<T>)`
 
 **Behavior:**
 
@@ -432,8 +308,8 @@ if (typeof config.maxBufferLength !== "number" || config.maxBufferLength <= 0) {
   errors.push("maxBufferLength must be positive number");
 }
 
-// BatchedPromptBuffer only
-if ("separator" in config) {
+// Batch mode only
+if (config.mode === "batch") {
   if (typeof config.separator !== "string" || !config.separator) {
     errors.push("separator must be non-empty string");
   } else if (config.separator.length > config.maxOutputLength) {
@@ -482,12 +358,14 @@ this._buffer = [];
 // Initialize lifecycle state
 this.lifecycleState = "active";
 
-// Initialize generator control
-this._generatorStarted = false;
-this.generator = null;
+// Initialize iterator control
+this._iteratorStarted = false;
+this.yieldResolverQueue = [];
+this.processingQueue = false;
 
 // Initialize yield recovery cache
 this.lastYieldCache = null;
+this._lastYieldRestored = false;
 
 // Setup initial data ready promise (includes both resolve and reject)
 this._resetDataReadyPromise();
@@ -508,7 +386,7 @@ this.terminationError = undefined;
 
 **CRITICAL:** ONLY `_addToBuffer()` calls this method (plus initial setup in constructor). This method atomically resolves the current promise with `true` (waking any waiters) then creates a new promise. This ensures resolved promises are cleaned up before new ones are created, preventing memory leaks.
 
-**Never Rejects:** The promise always resolves - either with `true` (data available) or an `Error` object (abort/termination). This prevents the generator's catch block from triggering on clean aborts.
+**Never Rejects:** The promise always resolves - either with `true` (data available) or an `Error` object (abort/termination). This ensures `_processNextQueue()` can distinguish between data availability and termination.
 
 ```typescript
 private _resetDataReadyPromise(): void {
@@ -523,45 +401,6 @@ private _resetDataReadyPromise(): void {
   this.dataReadyPromise = promise;
   this.resolveDataReady = resolve;
 }
-```
-
-### `_validateAndCoercePrompts()`
-
-**Signature:** `private _validateAndCoercePrompts(prompts: Array<{prompt: string, id: string | number}>): PromptBufferItem[]`
-
-**Purpose:** DRY validation logic for prompt/id format. Validates all prompts and coerces IDs to strings.
-
-**Behavior:**
-
-```typescript
-const errors: string[] = [];
-const validatedPrompts: PromptBufferItem[] = [];
-
-for (let i = 0; i < prompts.length; i++) {
-  const item = prompts[i];
-
-  // Validate prompt
-  if (typeof item.prompt !== "string" || !item.prompt.trim()) {
-    errors.push(`prompts[${i}].prompt must be non-empty string`);
-  }
-
-  // Validate and coerce ID
-  const idStr = String(item.id);
-  if (!idStr) {
-    errors.push(`prompts[${i}].id must not be empty`);
-  }
-
-  // Only add if no errors for this item
-  if (errors.length === 0) {
-    validatedPrompts.push({ prompt: item.prompt, id: idStr });
-  }
-}
-
-if (errors.length > 0) {
-  throw new PromptBufferValidationError(errors);
-}
-
-return validatedPrompts;
 ```
 
 ### `_addToBuffer()`
@@ -584,8 +423,12 @@ if (newTotal > this.config.maxBufferLength) {
   throw new PromptBufferCapacityError(newTotal, this.config.maxBufferLength);
 }
 
-// Validate output limits (delegates to concrete class)
-this._validateOutputLimit(data);
+// Validate output limits (mode-specific)
+if (this.config.mode === "batch") {
+  this._validateBatchOutputLimit(data);
+} else {
+  this._validateSerialOutputLimit(data);
+}
 
 // Mutate buffer
 if (operation === "push") {
@@ -602,9 +445,9 @@ if (wasEmpty && this._buffer.length > 0) {
 
 ### `addPrompt()`
 
-**Signature:** `addPrompt(prompt: string, id: string | number): void`
+**Signature:** `addPrompt(item: PromptBufferItem): void`
 
-**CRITICAL:** Must delegate to `_addToBuffer()` for buffer mutation and promise signaling - if this doesn't happen, generator hangs forever.
+**CRITICAL:** Must delegate to `_addToBuffer()` for buffer mutation and promise signaling - if this doesn't happen, `_processNextQueue()` hangs forever.
 
 **Behavior:**
 
@@ -617,11 +460,23 @@ if (this.lifecycleState !== "active") {
   );
 }
 
-// Validate and coerce to PromptBufferItem array
-const validated = this._validateAndCoercePrompts([{ prompt, id }]);
+// Validate item
+const errors: string[] = [];
 
-// Delegate to base class for capacity check, output validation, mutation, and signaling
-this._addToBuffer(validated, "push");
+if (typeof item.prompt !== "string" || !item.prompt.trim()) {
+  errors.push("prompt must be non-empty string");
+}
+
+if (item.id !== undefined && (typeof item.id !== "string" || !item.id)) {
+  errors.push("id must be non-empty string when provided");
+}
+
+if (errors.length > 0) {
+  throw new PromptBufferValidationError(errors);
+}
+
+// Delegate for capacity check, output validation, mutation, and signaling
+this._addToBuffer([item], "push");
 ```
 
 **Errors:**
@@ -633,9 +488,9 @@ this._addToBuffer(validated, "push");
 
 ### `addPrompts()`
 
-**Signature:** `addPrompts(prompts: Array<{prompt: string, id: string | number}>): void`
+**Signature:** `addPrompts(items: PromptBufferItem[]): void`
 
-**Atomic Batch Operation:** Validates all prompts before adding any to buffer (all-or-nothing semantics).
+**Atomic Batch Operation:** Validates all items before adding any to buffer (all-or-nothing semantics).
 
 **Behavior:**
 
@@ -649,15 +504,31 @@ if (this.lifecycleState !== "active") {
 }
 
 // Validate array not empty
-if (!Array.isArray(prompts) || prompts.length === 0) {
-  throw new PromptBufferValidationError(["prompts array must not be empty"]);
+if (!Array.isArray(items) || items.length === 0) {
+  throw new PromptBufferValidationError(["items array must not be empty"]);
 }
 
-// Validate and coerce all prompts
-const validatedPrompts = this._validateAndCoercePrompts(prompts);
+// Validate all items
+const errors: string[] = [];
 
-// Delegate to base class for capacity check, output validation, mutation, and signaling
-this._addToBuffer(validatedPrompts, "push");
+for (let i = 0; i < items.length; i++) {
+  const item = items[i];
+
+  if (typeof item.prompt !== "string" || !item.prompt.trim()) {
+    errors.push(`items[${i}].prompt must be non-empty string`);
+  }
+
+  if (item.id !== undefined && (typeof item.id !== "string" || !item.id)) {
+    errors.push(`items[${i}].id must be non-empty string when provided`);
+  }
+}
+
+if (errors.length > 0) {
+  throw new PromptBufferValidationError(errors);
+}
+
+// Delegate for capacity check, output validation, mutation, and signaling
+this._addToBuffer(items, "push");
 ```
 
 **Errors:**
@@ -743,7 +614,7 @@ return contents;
 
 **Signature:** `restoreLastYield(): boolean`
 
-**Returns:** `true` if cached items are available in buffer (already restored or just restored), `false` if nothing to restore
+**Returns:** `true` if cached items restored or already restored, `false` if nothing to restore
 
 **Behavior:**
 
@@ -761,23 +632,16 @@ if (this.lastYieldCache === null) {
   return false;
 }
 
-// Check if cached items are already in buffer (at front)
-// Compare IDs in order from front of buffer
-const cacheIds = this.lastYieldCache.map((item) => item.id);
-const bufferFrontIds = this._buffer
-  .slice(0, cacheIds.length)
-  .map((item) => item.id);
-
-// If all cached IDs match buffer front in order, items already restored
-if (
-  cacheIds.length === bufferFrontIds.length &&
-  cacheIds.every((id, idx) => id === bufferFrontIds[idx])
-) {
+// Check if already restored
+if (this._lastYieldRestored) {
   return true;
 }
 
-// Delegate to base class for capacity check, output validation, mutation, and signaling
+// Delegate to _addToBuffer for capacity check, output validation, mutation, and signaling
 this._addToBuffer(this.lastYieldCache, "unshift");
+
+// Mark as restored
+this._lastYieldRestored = true;
 
 return true;
 ```
@@ -792,18 +656,13 @@ return true;
 
 **Signature:** `dispose(): void`
 
-**Purpose:** Initiates cleanup when iterator never started or instance no longer needed. Safe to call multiple times (idempotent).
+**Purpose:** Initiates cleanup when instance no longer needed. Safe to call multiple times (idempotent via lifecycleState check in performCleanup).
 
 **Behavior:**
 
 ```typescript
-// If generator running, trigger cleanup via .return()
-if (this.generator && this.lifecycleState === "active") {
-  this.generator.return(); // Generator's finally block calls performCleanup()
-} else {
-  // Iterator never started or already terminated
-  this.performCleanup(); // Direct cleanup call
-}
+// Direct cleanup call - performCleanup() handles state check
+this.performCleanup();
 ```
 
 ### `onCleanupComplete()`
@@ -818,7 +677,7 @@ if (this.generator && this.lifecycleState === "active") {
 
 ```typescript
 // If iterator never started, resolve immediately (no cleanup needed)
-if (!this._generatorStarted) {
+if (!this._iteratorStarted) {
   return Promise.resolve(undefined);
 }
 
@@ -829,129 +688,196 @@ return this.cleanupCompletePromise;
 
 **Signature:** `[Symbol.asyncIterator](signal?: AbortSignal): AsyncIterator<T>`
 
-**Returns:** AsyncIterator that yields formatted output of type T to consumer
+**Returns:** AsyncIterator object with `next()`, `return()`, and `throw()` methods
 
 **Single Invocation:** Can only be called once per buffer instance. Subsequent calls throw `PromptBufferStateError`.
 
-**Generator Storage:** Generator instance stored in `this.generator` for external control via `.return()` (abort) and `.throw()` (error injection).
+**FIFO Queue Management:** Pending `next()` calls are queued and processed in FIFO order by `_processNextQueue()` worker.
 
 **Behavior:**
 
-_Pre-checks and Setup:_
-
 ```typescript
 // Check can only start once
-if (this._generatorStarted) {
+if (this._iteratorStarted) {
   throw new PromptBufferStateError(
     this.lifecycleState,
     "Iterator already started"
   );
 }
 
-this._generatorStarted = true;
+this._iteratorStarted = true;
 
-// Create and store generator
-this.generator = this.createGenerator(signal);
+// Store signal reference
 this.abortSignal = signal;
 
-// Register abort event listener
-if (signal) {
-  if (signal.aborted) {
-    // Pre-aborted: immediately trigger cleanup
-    this.generator.return();
-  } else {
-    // Register listener for future abort
-    this.abortListener = () => {
-      this.generator?.return();
-    };
-    signal.addEventListener("abort", this.abortListener);
-  }
-}
-
-return this.generator;
-```
-
-_Generator Loop:_
-
-The `createGenerator()` private method implements the async generator:
-
-```typescript
-private async *createGenerator(signal?: AbortSignal): AsyncGenerator<T> {
-  try {
-    while (this.lifecycleState === 'active' && !signal?.aborted) {
-      // Wait for data - await internal dataReadyPromise (never rejects)
-      if (this._buffer.length === 0) {
-        const result = await this.dataReadyPromise;
-
-        // If resolved with error (abort/termination), break cleanly without throwing
-        if (result instanceof Error) break;
-      }
-
-      if (signal?.aborted || this.lifecycleState !== 'active') break;
-
-      // Re-check buffer - clearBuffer() might have been called between promise resolve and wake-up
-      if (this._buffer.length === 0) continue;
-
-      const output = this._processYield(); // MUST BE SYNCHRONOUS: computes content, formats output, calls onYield, mutates buffer
-
-      yield output;
-    }
-  } catch (error) {
-    // Transition to terminated state (only for real execution errors: onYield throws, processing fails)
-    this.lifecycleState = 'terminated';
-    this.terminationError = error;
-    throw error;
-  } finally {
-    // performCleanup() will resolve dataReadyPromise with error to wake any waiting callers
+// Handle pre-aborted signal
+if (signal?.aborted) {
+  // Store signal reason and perform cleanup
+  this.returnValue = signal.reason;
+  this.performCleanup();
+  // Fall through - iterator methods already handle closed state correctly
+} else if (signal) {
+  // Register abort listener for future abort
+  this.abortListener = () => {
+    // Store signal reason as return value for consistency
+    this.returnValue = signal.reason;
+    // Trigger cleanup - will resolve pending next() calls with returnValue
     this.performCleanup();
-  }
+  };
+  signal.addEventListener("abort", this.abortListener);
 }
+
+// Return iterator object with explicit methods
+return {
+  next: async (): Promise<IteratorResult<T>> => {
+    // Check state immediately - if closed, return consistent final value
+    if (this.lifecycleState !== "active") {
+      return { done: true, value: this.returnValue };
+    }
+
+    // Create deferred promise and add to queue
+    const { promise, resolve } = Promise.withResolvers<IteratorResult<T>>();
+    this.yieldResolverQueue.push(resolve);
+
+    // Try to process queue immediately
+    this._processNextQueue();
+
+    // Return promise that will resolve when this call's turn comes
+    return promise;
+  },
+
+  return: async (value?: any): Promise<IteratorResult<T>> => {
+    // Only store returnValue and trigger cleanup if active
+    if (this.lifecycleState === "active") {
+      this.returnValue = value;
+      this.lifecycleState = "aborted";
+      this.performCleanup();
+    }
+
+    // Always return stored returnValue (consistency with closed state)
+    return { done: true, value: this.returnValue };
+  },
+
+  throw: async (error?: any): Promise<IteratorResult<T>> => {
+    // Normalize error to Error object
+    const normalizedError = error instanceof Error
+      ? error
+      : new Error(error !== undefined ? String(error) : "Iterator terminated");
+
+    // If already closed, reject the promise
+    if (this.lifecycleState !== "active") {
+      return Promise.reject(normalizedError);
+    }
+
+    // If active, transition to terminated
+    this.lifecycleState = "terminated";
+    this.terminationError = normalizedError;
+    this.performCleanup();
+    return { done: true, value: undefined };
+  },
+};
 ```
 
-#### Iterator Protocol - External Control
+#### Iterator Protocol Methods
 
-**`.return()` - Abort Flow:**
+**`next()` Method:**
 
-When `.return()` is called on the stored generator (by consumer or abort listener):
+1. Immediately returns `{done: true, value: returnValue}` if not active
+2. Creates deferred promise with `Promise.withResolvers()`
+3. Adds promise resolver to `yieldResolverQueue` (FIFO)
+4. Calls `_processNextQueue()` to start processing if not already running
+5. Returns promise that resolves when this call's turn is processed
 
-1. Generator's finally block executes immediately (bypasses catch block)
-2. `performCleanup()` detects `lifecycleState === 'active'` and transitions to `aborted`
-3. Buffer contents preserved
-4. Returns `{done: true, value: undefined}`
+**`return(value?)` Method:**
 
-**`.throw(error)` - Error Injection:**
+1. If active: stores `value` in `returnValue`, transitions to `aborted`, calls `performCleanup()`
+2. If not active: no state change
+3. Always returns `{done: true, value: returnValue}`
 
-When `.throw(error)` is called on the stored generator:
+**`throw(error?)` Method:**
 
-1. Error injected at next suspension point (await or yield)
-2. If in synchronous yield processing (between await and yield), injection waits until yield completes
-3. Caught by generator's catch block → transitions to `terminated` state
-4. Error stored in `terminationError`
-5. Buffer contents preserved
-6. Error rethrown to caller
-7. Generator's finally block executes (`performCleanup()`)
+1. Normalizes error to Error object (handles undefined, non-Error values)
+2. If not active: returns `Promise.reject(normalizedError)`
+3. If active: transitions to `terminated`, stores `normalizedError` in `terminationError`, calls `performCleanup()`, returns `{done: true}`
 
 #### Abort Signal Integration
 
-**Event Listener Behavior:** Listener registered during setup fires asynchronously when signal aborts. Delegates to `.return()` - does not manage state directly. If abort fires during synchronous yield processing, the yield completes before cleanup begins. State transition and dataReadyPromise resolution (with Error) occur in `performCleanup()`.
+**Event Listener Behavior:** Listener registered during setup fires asynchronously when signal aborts. Stores `signal.reason` in `returnValue` and calls `performCleanup()` directly. State transition and queue draining occur in `performCleanup()`.
+
+### `_processNextQueue()`
+
+**Signature:** `private async _processNextQueue(): Promise<void>`
+
+**Purpose:** Worker method that processes pending `next()` calls from the queue in FIFO order
+
+**Single Processor:** Uses `processingQueue` flag to ensure only one instance runs at a time. Multiple concurrent calls to `_processNextQueue()` are safe - subsequent calls return immediately if processor is already running.
+
+**Behavior:**
+
+```typescript
+// Only one processing loop should run at a time
+if (this.processingQueue) return;
+this.processingQueue = true;
+
+try {
+  while (this.yieldResolverQueue.length > 0 && this.lifecycleState === "active") {
+    // If buffer has data, process it
+    if (this._buffer.length > 0) {
+      // Process first queued call
+      const resolver = this.yieldResolverQueue.shift()!;
+
+      try {
+        // Process yield (mode-specific)
+        const output =
+          this.config.mode === "batch"
+            ? this._processBatchYield()
+            : this._processSerialYield();
+
+        resolver({ done: false, value: output });
+      } catch (error) {
+        // Catch error and close gracefully
+        this.lifecycleState = "terminated";
+        this.terminationError = error;
+
+        // Resolve this call as done (not reject)
+        resolver({ done: true, value: undefined });
+
+        // performCleanup() will drain remaining queue items
+        this.performCleanup();
+        return;
+      }
+    }
+
+    // If buffer empty, wait for data
+    if (this._buffer.length === 0) {
+      await this.dataReadyPromise;
+    }
+  }
+} finally {
+  this.processingQueue = false;
+}
+```
+
+**Error Handling:** Processing errors (from `_processBatchYield()`, `_processSerialYield()`, or `onYield` callback) transition to `terminated` state, resolve current pending call with `{done: true}`, then call `performCleanup()` which drains remaining queue items.
+
+**FIFO Guarantee:** Queue items processed in exact order they were added (via `shift()` from front of array). `_addToBuffer()` signals data availability which wakes this processor to handle next queued call.
 
 ### `performCleanup()`
 
 **Signature:** `private performCleanup(): void`
 
-**CRITICAL:** dataReadyPromise must be resolved with error to wake any waiting callers. The promise NEVER rejects - it resolves with an Error object. This prevents the generator's catch block from triggering on clean aborts.
+**CRITICAL:** Must drain yieldResolverQueue by resolving all pending next() calls with `{done: true, value: returnValue}`. This wakes all waiting consumers with consistent final state.
 
-**CRITICAL:** performCleanup() must be safe to call multiple times - all nullable properties checked before use, safe to call in any state (pre-started generator, post-termination, etc.).
+**CRITICAL:** dataReadyPromise must be resolved with error to wake any waiting `_processNextQueue()` calls. The promise NEVER rejects - it resolves with an Error object.
 
-Called from generator's finally block to ensure cleanup always occurs.
+**CRITICAL:** performCleanup() must be safe to call multiple times - all nullable properties checked before use, safe to call in any state (pre-started iterator, post-termination, etc.).
+
+Called from iterator methods (`return()`, `throw()`), `_processNextQueue()` error handler, abort listener, and `dispose()`.
 
 **Behavior:**
 
 ```typescript
-// Capture abort reason before nulling references
-const abortReason = this.abortSignal?.reason;
-
-// If still active, means .return() was called without abort listener
+// Safety check: transition to aborted if caller didn't set state (abort listener, dispose)
 if (this.lifecycleState === "active") {
   this.lifecycleState = "aborted";
 }
@@ -961,7 +887,7 @@ if (this.lifecycleState === "active") {
 if (this.resolveDataReady) {
   const error =
     this.lifecycleState === "aborted"
-      ? new PromptBufferAbortError(abortReason)
+      ? new PromptBufferAbortError(this.returnValue)
       : this.terminationError;
   this.resolveDataReady(error);
   this.resolveDataReady = null;
@@ -975,29 +901,26 @@ if (this.abortSignal && this.abortListener) {
 // Null signal reference for garbage collection
 this.abortSignal = undefined;
 
-// Null generator reference for garbage collection
-this.generator = null;
-
-// Resolve cleanup promise
-if (this.lifecycleState === "aborted") {
-  this.resolveCleanupComplete(abortReason);
-} else {
-  this.resolveCleanupComplete(this.terminationError);
+// Drain pending next() queue
+while (this.yieldResolverQueue.length > 0) {
+  const resolver = this.yieldResolverQueue.shift()!;
+  resolver({ done: true, value: this.returnValue });
 }
+
+// Resolve cleanup promise with error or returnValue
+this.resolveCleanupComplete(this.terminationError || this.returnValue);
 this.resolveCleanupComplete = null;
 ```
 
-## Class-Specific Implementations
+## Mode-Specific Implementations
 
-The two concrete classes branch here to provide different operational behaviors. Each implements the abstract methods `_addToBuffer()` and `_processYield()` defined in `AbstractPromptBuffer`.
+The single PromptBuffer class uses private methods to handle mode-specific behavior. Methods check `config.mode` and branch to appropriate logic.
 
-### BatchedPromptBuffer
+### `_calculateBatchedLength()`
 
-Concatenates all buffered prompts with separator on each yield.
+**Signature:** `private _calculateBatchedLength(): number`
 
-#### `_calculateBatchedLength()`
-
-**Signature:** `protected _calculateBatchedLength(): number`
+**Purpose:** Helper method for batch mode to calculate total length including separators
 
 **Returns:** Total length of all buffered prompts including separators
 
@@ -1010,32 +933,27 @@ const promptsLength = this._buffer.reduce(
   (sum, item) => sum + item.prompt.length,
   0
 );
-const separatorsLength =
-  (this._buffer.length - 1) * this.config.separator.length;
+// TypeScript knows config has separator in batch mode
+const separator = (this.config as BatchConfig<T>).separator;
+const separatorsLength = (this._buffer.length - 1) * separator.length;
 return promptsLength + separatorsLength;
 ```
 
-#### `_validateOutputLimit()`
+### `_validateBatchOutputLimit()`
 
-**Signature:** `protected _validateOutputLimit(data: PromptBufferItem[]): void`
+**Signature:** `private _validateBatchOutputLimit(data: PromptBufferItem[]): void`
 
-**Validation:** Calculate concatenated length of current buffer + new data (with separators), validate against `maxOutputLength`.
+**Purpose:** Validate concatenated total length for batch mode
 
 **Behavior:**
 
 ```typescript
-// Calculate current buffer length
 const currentBatchedLength = this._calculateBatchedLength();
-
-// Calculate new data length
 const newDataLength = data.reduce((sum, item) => sum + item.prompt.length, 0);
 
-// Calculate separators needed:
-// - Between current buffer and first new item (if buffer not empty)
-// - Between new items
-const currentBufferSeparators =
-  currentBatchedLength > 0 ? this.config.separator.length : 0;
-const newDataSeparators = (data.length - 1) * this.config.separator.length;
+const separator = (this.config as BatchConfig<T>).separator;
+const currentBufferSeparators = currentBatchedLength > 0 ? separator.length : 0;
+const newDataSeparators = (data.length - 1) * separator.length;
 
 const totalLength =
   currentBatchedLength +
@@ -1051,56 +969,15 @@ if (totalLength > this.config.maxOutputLength) {
 }
 ```
 
-#### `_processYield()`
+### `_validateSerialOutputLimit()`
 
-**Signature:** `protected _processYield(): T`
+**Signature:** `private _validateSerialOutputLimit(data: PromptBufferItem[]): void`
 
-**Synchronous Requirement:** Must be synchronous (no await/yield). Prevents buffer corruption if onYield throws - buffer remains unchanged on error.
-
-**Returns:** Formatted output ready to yield to consumer
+**Purpose:** Validate each individual prompt length for serial mode
 
 **Behavior:**
 
 ```typescript
-// Concatenate all buffer items with separator (read-only)
-const content = this._buffer
-  .map((item) => item.prompt)
-  .join(this.config.separator);
-
-// Copy items for callback (read-only)
-const items = [...this._buffer];
-
-// Transform content into output format
-const output = this.formatOutput(content);
-
-// Call onYield callback with transformed output - if throws, buffer unchanged
-this.onYield?.({ output, items });
-
-// Cache items before clearing buffer (for yield recovery)
-this.lastYieldCache = [...this._buffer];
-
-// Clear buffer
-this._buffer.length = 0;
-
-return output;
-```
-
----
-
-### SerialPromptBuffer
-
-Yields one buffered prompt at a time in FIFO order.
-
-#### `_validateOutputLimit()`
-
-**Signature:** `protected _validateOutputLimit(data: PromptBufferItem[]): void`
-
-**Validation:** Validate each individual prompt against `maxOutputLength`.
-
-**Behavior:**
-
-```typescript
-// Validate each prompt individually
 for (let i = 0; i < data.length; i++) {
   const prompt = data[i].prompt;
   if (prompt.length > this.config.maxOutputLength) {
@@ -1112,35 +989,114 @@ for (let i = 0; i < data.length; i++) {
 }
 ```
 
-#### `_processYield()`
+### `_performYield()`
 
-**Signature:** `protected _processYield(): T`
+**Signature:** `private _performYield(itemsToYield: PromptBufferItem[], content: string): T`
 
-**Synchronous Requirement:** Must be synchronous (no await/yield). Prevents buffer corruption if onYield throws - buffer remains unchanged on error.
+**Purpose:** Common yield sequence - format output, invoke callback, update cache
+
+**Synchronous Requirement:** Must be synchronous (no await/yield)
+
+**Parameters:**
+
+- `itemsToYield` - Items being yielded (for onYield callback and cache)
+- `content` - String content to format (batch: concatenated, serial: single prompt)
 
 **Returns:** Formatted output ready to yield to consumer
 
 **Behavior:**
 
 ```typescript
-// Read first item from buffer (read-only)
-const item = this._buffer[0];
-const content = item.prompt;
-
-// Transform content into output format
 const output = this.formatOutput(content);
+this.onYield?.({ output, items: itemsToYield });
 
-// Call onYield callback with transformed output - if throws, buffer unchanged
-this.onYield?.({ output, items: [item] });
+// Reset restoration flag and update cache
+this._lastYieldRestored = false;
+this.lastYieldCache = itemsToYield;
 
-// Cache item before removing from buffer (for yield recovery)
-this.lastYieldCache = [item];
+return output;
+```
 
-// Shift first item from buffer
+### `_processBatchYield()`
+
+**Signature:** `private _processBatchYield(): T`
+
+**Purpose:** Concatenate all buffer items with separator and yield
+
+**Synchronous Requirement:** Must be synchronous (no await/yield)
+
+**Returns:** Formatted output ready to yield to consumer
+
+**Behavior:**
+
+```typescript
+const separator = (this.config as BatchConfig<T>).separator;
+const content = this._buffer.map((item) => item.prompt).join(separator);
+const items = [...this._buffer];
+
+const output = this._performYield(items, content);
+this._buffer.length = 0;
+
+return output;
+```
+
+### `_processSerialYield()`
+
+**Signature:** `private _processSerialYield(): T`
+
+**Purpose:** Take first buffer item and yield
+
+**Synchronous Requirement:** Must be synchronous (no await/yield)
+
+**Returns:** Formatted output ready to yield to consumer
+
+**Behavior:**
+
+```typescript
+const item = this._buffer[0];
+
+const output = this._performYield([item], item.prompt);
 this._buffer.shift();
 
 return output;
 ```
+
+---
+
+## Claude Code SDK Integration
+
+The PromptBuffer component must be tested with Claude Code TypeScript SDK types to validate the generic architecture works correctly.
+
+**SDK Message Type (from @anthropic-ai/sdk):**
+
+```typescript
+type SDKUserMessage = {
+  type: "user";
+  message: {
+    role: "user";
+    content: string;
+  };
+};
+```
+
+**formatOutput Function for SDK Integration:**
+
+```typescript
+const formatOutput = (content: string): SDKUserMessage => ({
+  type: "user",
+  message: {
+    role: "user",
+    content,
+  },
+});
+```
+
+**Integration Test Requirements:**
+
+- Verify PromptBuffer<SDKUserMessage> compiles with SDK types
+- Verify SDK's query() method accepts PromptBuffer as AsyncIterable input
+- Verify both batch and serial modes work with SDK consumption
+- Test scenarios documented in plan/claude-session/research/ref-sdk-patterns.md
 
 ---
 
@@ -1154,15 +1110,15 @@ Tests focus on the high-risk areas: concurrent operations, async coordination, s
 
 **Unit Tests**
 
-- **What:** Individual methods, state transitions, error conditions, class-specific behavior (BatchedPromptBuffer vs SerialPromptBuffer)
+- **What:** Individual methods, state transitions, error conditions, mode-specific behavior (batch vs serial)
 - **Why:** Fast feedback on core logic, validation, and error handling
 - **Coverage Target:** All public methods, all state transitions, all error classes
 
 **Integration Tests**
 
 - **What:** AsyncIterator consumption by SDK-like consumer, concurrent addPrompt operations with real async contexts, abort signal integration
-- **Why:** Verify async generator protocol, promise coordination, and SDK contract compliance
-- **Coverage Target:** All AsyncIterator protocol methods (.next(), .return(), .throw()), all lifecycle transitions under load
+- **Why:** Verify AsyncIterator protocol, promise coordination, FIFO queue processing, and SDK contract compliance
+- **Coverage Target:** All AsyncIterator protocol methods (.next(), .return(), .throw()), all lifecycle transitions under load, concurrent next() call ordering
 
 ### Test Boundaries & Mocking Strategy
 
@@ -1236,7 +1192,7 @@ Tests focus on the high-risk areas: concurrent operations, async coordination, s
 
 **Yield Sequence Synchronicity (Success Criteria #3)**
 
-- **Scenario:** onYield callback throws during `_processYield()` - verify buffer unchanged, error propagates to iterator consumer, state transitions to "terminated"
+- **Scenario:** onYield callback throws during yield processing - verify buffer unchanged, error propagates to iterator consumer, state transitions to "terminated"
 - **Scenario:** AbortSignal fires during synchronous yield processing (between await return and yield) - verify synchronous processing completes, then transitions to "aborted"
 - **Scenario:** Multiple yields in sequence, onYield throws on third yield - verify first two yields succeeded with buffer mutations, third yield fails with buffer unchanged
 - **Edge Case:** onYield callback throws but error is caught - verify buffer still unchanged (consistency preserved even if error handling changes)
@@ -1247,13 +1203,13 @@ Tests focus on the high-risk areas: concurrent operations, async coordination, s
 - **Scenario:** onDataAvailable() called after prompts exist - verify promise resolves immediately
 - **Scenario:** onDataAvailable() called after abort - verify promise rejects with PromptBufferAbortError
 - **Scenario:** Multiple concurrent onDataAvailable() calls with single addPrompt() - verify all callers resolve simultaneously (same promise instance)
-- **Scenario:** dataReadyPromise resolved, generator resets it, new onDataAvailable() call - verify new promise instance created by generator (not by clearBuffer or other methods)
+- **Scenario:** dataReadyPromise resolved, `_processNextQueue()` consumes data, new onDataAvailable() call - verify new promise instance created by `_addToBuffer()` (not by clearBuffer or other methods)
 - **Edge Case:** dataReadyPromise rejected in cleanup, onDataAvailable() called again - verify returns same rejected promise, rejectDataReady is null
 
 **Yield Recovery (Success Criteria #4)**
 
-- **Scenario (BatchedPromptBuffer):** Yield batch of 3 prompts, call restoreLastYield() - verify all 3 individual PromptBufferItems restored to front of buffer in original order, returns true
-- **Scenario (SerialPromptBuffer):** Yield single prompt, call restoreLastYield() - verify single PromptBufferItem restored to front of buffer, returns true
+- **Scenario (batch mode):** Yield batch of 3 prompts, call restoreLastYield() - verify all 3 individual PromptBufferItems restored to front of buffer in original order, returns true
+- **Scenario (serial mode):** Yield single prompt, call restoreLastYield() - verify single PromptBufferItem restored to front of buffer, returns true
 - **Scenario:** Restore cached items, verify next yield delivers restored items first - verify restored prompts appear at buffer front and are re-yielded before any new prompts
 - **Scenario:** Call restoreLastYield() twice without yielding between calls - verify first call returns true (restores), second call returns true (already in buffer, idempotent), items not duplicated in buffer
 - **Scenario:** Restore cached items, yield them via iterator, call restoreLastYield() again - verify returns true (cache persists, restores again to support multiple interrupt cycles)
@@ -1269,8 +1225,8 @@ Tests focus on the high-risk areas: concurrent operations, async coordination, s
 - **Scenario:** Add batch of 5 prompts - verify all prompts validated before any added (inspect buffer between validation and add operations)
 - **Scenario:** Add batch with validation failure at index 3 - verify buffer unchanged, no prompts from batch added
 - **Scenario:** Add batch that would exceed maxBufferLength - verify PromptBufferCapacityError, buffer unchanged
-- **Scenario (BatchedPromptBuffer):** Add batch where total concatenated length (with existing buffer + separators) exceeds maxOutputLength - verify PromptBufferOutputLimitError, buffer unchanged
-- **Scenario (SerialPromptBuffer):** Add batch where one prompt exceeds maxOutputLength - verify PromptBufferOutputLimitError, buffer unchanged
+- **Scenario (batch mode):** Add batch where total concatenated length (with existing buffer + separators) exceeds maxOutputLength - verify PromptBufferOutputLimitError, buffer unchanged
+- **Scenario (serial mode):** Add batch where one prompt exceeds maxOutputLength - verify PromptBufferOutputLimitError, buffer unchanged
 - **Scenario:** Empty array - verify PromptBufferValidationError thrown
 - **Scenario:** Successfully add batch of 10 prompts - verify dataReadyPromise resolved once (not 10 times), all prompts in buffer in correct order
 - **Scenario:** Add batch while iterator active - verify all prompts added to buffer and yielded in FIFO order
@@ -1293,8 +1249,8 @@ Tests focus on the high-risk areas: concurrent operations, async coordination, s
   - Invalid id in batch (empty after String coercion at index 1) - verify PromptBufferValidationError with index
   - Multiple validation failures across batch - verify single PromptBufferValidationError with errors array containing all failures with indices
   - Capacity exceeded - verify PromptBufferCapacityError when current buffer + batch length exceeds maxBufferLength
-  - Output limit exceeded (BatchedPromptBuffer) - verify PromptBufferOutputLimitError when total concatenated length exceeds maxOutputLength
-  - Output limit exceeded (SerialPromptBuffer) - verify PromptBufferOutputLimitError when any individual prompt exceeds maxOutputLength
+  - Output limit exceeded (batch mode) - verify PromptBufferOutputLimitError when total concatenated length exceeds maxOutputLength
+  - Output limit exceeded (serial mode) - verify PromptBufferOutputLimitError when any individual prompt exceeds maxOutputLength
   - Validation failure leaves buffer unchanged - verify buffer state identical before/after failed addPrompts()
   - Called after abort - verify PromptBufferStateError thrown
   - dataReadyPromise resolved once - verify single resolution after successful batch add, not per prompt
@@ -1302,32 +1258,32 @@ Tests focus on the high-risk areas: concurrent operations, async coordination, s
   - [Symbol.asyncIterator]() with pre-aborted signal - verify immediate PromptBufferAbortError throw, state transitions to "aborted"
   - AbortSignal with custom reason - verify PromptBufferAbortError.reason matches signal.reason
 
-**Class-Specific Behavior**
+**Mode-Specific Behavior**
 
-- **BatchedPromptBuffer:**
+- **Batch mode:**
   - Empty buffer yield - verify empty string returned
   - Single prompt - verify no separator added
   - Multiple prompts - verify correct separator placement between prompts, FIFO order
   - `_calculateBatchedLength()` - verify correct calculation with empty buffer, single prompt, multiple prompts
   - Output limit validation - verify addPrompt rejects when concatenated total would exceed maxOutputLength
   - Separator length validation - verify separator exceeding maxOutputLength rejected in constructor
-- **SerialPromptBuffer:**
+- **Serial mode:**
   - Single prompt yield - verify only first prompt yielded, buffer length decreases by 1
   - Subsequent yields - verify FIFO order maintained across multiple .next() calls
   - maxOutputLength validation - verify single prompt exceeding limit throws PromptBufferOutputLimitError
 
 **Memory Safety**
 
-- **Scenario:** Complete lifecycle (active → aborted) - verify AbortSignal listener removed, generator nulled, no dangling references
-- **Scenario:** Complete lifecycle (active → terminated) - verify cleanup completes, generator nulled, onCleanupComplete() resolves
-- **Edge Case:** Rapid abort/cleanup cycles - verify no listener accumulation, no memory leaks, generator properly released
+- **Scenario:** Complete lifecycle (active → aborted) - verify AbortSignal listener removed, yieldResolverQueue drained, no dangling references
+- **Scenario:** Complete lifecycle (active → terminated) - verify cleanup completes, yieldResolverQueue drained, onCleanupComplete() resolves
+- **Edge Case:** Rapid abort/cleanup cycles - verify no listener accumulation, no memory leaks, queue properly drained
 
 ### Test Implementation Notes
 
 **Test Organization:**
 
-- File structure: `test/prompt-buffer/` with separate files for AbstractPromptBuffer, BatchedPromptBuffer, SerialPromptBuffer, and integration tests
-- Naming: `<ClassName>.test.ts` for unit tests, `<ClassName>.integration.test.ts` for async/concurrency tests
+- File structure: `test/prompt-buffer/` with separate files for PromptBuffer unit tests, mode-specific tests, and integration tests
+- Naming: `PromptBuffer.test.ts` for unit tests, `PromptBuffer.integration.test.ts` for async/concurrency tests, `PromptBuffer.modes.test.ts` for mode-specific behavior
 
 **Test Utilities:**
 
