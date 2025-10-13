@@ -2,7 +2,7 @@
 
 ## Open Items
 
-- none
+- None
 
 ## Deferred to Design
 
@@ -11,6 +11,7 @@
 ## Research and References
 
 - SDK Patterns `plan/claude-session/research/ref-sdk-patterns.md` - Confirms minimal SDKUserMessage structure and AsyncIterable contract
+- Generator Pattern `plan/research/ref-interruptible-generator.md` - Confirms viability of async generator
 - ClaudeSession Design `plan/claude-session/design-claude-session.md`
 - ClaudeSession Requirements `plan/claude-session/requirements-claude-session.md`
 
@@ -20,10 +21,7 @@
 
 ## Objective
 
-Create a generic PromptBuffer class that manages incoming user prompts and provides them to consumers via AsyncIterator interface. The class is designed to be consumer-agnostic through a configurable formatOutput function, allowing it to work with any consumer type. A reference design demonstrates integration with the Claude Code TypeScript SDK's `query()` method streaming input mode as part of the ClaudeSession component. The class supports two operational modes: batch mode ensures conversational coherence by presenting all concurrent user inputs together, while serial mode provides deterministic behavior for testing scenarios by yielding one prompt at a time. The component exposes a generic AsyncIterator interface and provides an interface for queueing incoming prompts. The component also supports restoring only the most recent yielded prompt(s) back to the buffer, enabling recovery if the consumer was interrupted before processing.
-
-1. **Batch mode**: Returns entire buffer contents concatenated in FIFO order joined with `separator` each time consumer calls `next()`
-2. **Serial mode**: Returns single item in FIFO order each time consumer calls `next()`, for deterministic testing and experimentation
+Create a generic `PromptBuffer<T>` class that manages streaming user prompts and delivers them to ai agent consumers via AsyncIterator interface. The component supports two operational modes: batch mode (concatenates all buffered prompts for conversational coherence) and serial mode (yields one prompt at a time for deterministic testing). A reference implementation demonstrates integration with the Claude Code TypeScript SDK.
 
 ## Out of Scope
 
@@ -47,7 +45,7 @@ Create a generic PromptBuffer class that manages incoming user prompts and provi
 
 ## Mandatory Constraints [Hard limits or restrictions on the solution space] (optional)
 
-- **Iterator implementation approach**: MUST use manual AsyncIterator implementation (not async generators). Async generators hide termination behavior (queued .return(), code execution after suspension points) that prevents direct control needed for FIFO queue processing and immediate cleanup. Manual implementation provides direct control over error propagation (throw() method) and explicit management of pending promise resolution during abort and termination scenarios.
+- **Iterator implementation approach**: MUST use async generator implementation. Research has validated that async generators provide the necessary control for FIFO queue processing, termination behavior, and cleanup requirements.
 
 ## Functional Requirements
 
@@ -57,13 +55,13 @@ Create a generic PromptBuffer class that manages incoming user prompts and provi
 
 To establish a clear architectural contract, the following names and structures are mandatory constraints for the public interface.
 
-| Element                    | Name                             | Required Structure                                           | Purpose                                                                                                                                                                                  |
-| :------------------------- | :------------------------------- | :----------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Array Item Type**        | **`PromptBufferItem`**           | `{ prompt: string, id?: string }`                            | Defines the atomic unit of data stored in the buffer. The `id` is optional and used only for caller tracking/correlation purposes.                                                       |
-| **Array Type Alias**       | **`PromptBufferContents`**       | `PromptBufferItem[]`                                         | Defines the type for returning the full buffer contents via public accessors (e.g., `getBufferContents()`, `clearBuffer()`).                                                             |
-| **State Type Alias**       | **`PromptBufferState`**          | `"active" \| "aborted" \| "terminated"`                      | Defines the lifecycle state returned by `getState()` method.                                                                                                                             |
-| **Generic Type Parameter** | **`T`**                          | Generic type parameter for formatOutput function return type | Defines the type of values yielded by the iterator. Consumer specifies this type (e.g., `PromptBuffer<SDKUserMessage>` for Claude SDK integration).                                      |
-| **onYield arguments**      | **`onYieldArgs<T>`**             | `{output: T, items: PromptBufferItem[]}`                     | The formatted output that will be yielded to the consumer and the array of PromptBufferItem(s) that make up the content (single item array in serial mode, multiple items in batch mode) |
+| Element                    | Name                       | Required Structure                                           | Purpose                                                                                                                                                                                  |
+| :------------------------- | :------------------------- | :----------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Array Item Type**        | **`PromptBufferItem`**     | `{ prompt: string, id?: string }`                            | Defines the atomic unit of data stored in the buffer. The `id` is optional and used only for caller tracking/correlation purposes.                                                       |
+| **Array Type Alias**       | **`PromptBufferContents`** | `PromptBufferItem[]`                                         | Defines the type for returning the full buffer contents via public accessors (e.g., `getBufferContents()`, `clearBuffer()`).                                                             |
+| **State Type Alias**       | **`PromptBufferState`**    | `"active" \| "aborted" \| "terminated"`                      | Defines the lifecycle state returned by `getState()` method.                                                                                                                             |
+| **Generic Type Parameter** | **`T`**                    | Generic type parameter for formatOutput function return type | Defines the type of values yielded by the iterator. Consumer specifies this type (e.g., `PromptBuffer<SDKUserMessage>` for Claude SDK integration).                                      |
+| **onYield arguments**      | **`onYieldArgs<T>`**       | `{output: T, items: PromptBufferItem[]}`                     | The formatted output that will be yielded to the consumer and the array of PromptBufferItem(s) that make up the content (single item array in serial mode, multiple items in batch mode) |
 
 **Required Configuration (Caller-Provided):**
 
@@ -203,15 +201,13 @@ Serial mode:
 
 **AsyncIterator Protocol Compliance:**
 
-- `return(value?)` must store the value and return it consistently in all subsequent `next()` calls as `{done: true, value: <stored value>}`
-- `throw(error)` behavior depends on iterator state:
-  - **Active state**: Catches the error, returns `{done: true, value: undefined}`, stores error internally for observability, transitions to terminated
-  - **Closed state (aborted/terminated)**: Rejects with the error (Promise.reject) - iterator already closed, nowhere for error to go
-- When AbortSignal fires, `signal.reason` becomes the stored return value for all pending/subsequent `next()` calls
-- All pending `next()` calls during termination resolve with `{done: true, value: <stored return value>}` where stored return value is:
-  - The value passed to `return(value?)` if terminated via return
-  - `signal.reason` if terminated via AbortSignal
-  - `undefined` if terminated via `throw(error)` or processing error
+All iterator methods return Promises. Return values from generator methods is returned to the caller as a Promise that resolves to `{ done: true|false, value: <value> }` where <value> is the return value from the function and the value of `done` is added by the internal generator code. The following matrix defines the expected behavior across generator states.
+
+| Method             | active                       | aborted                          | terminated                       |
+| ------------------ | ---------------------------- | -------------------------------- | -------------------------------- |
+| **next()**         | `{done: false, value: T}`    | `{done: true, value: undefined}` | `{done: true, value: undefined}` |
+| **return(value?)** | `{done: true, value: value}` | `{done: true, value: value}`     | `{done: true, value: value}`     |
+| **throw(error)**   | `.reject(error)`             | `.reject(error)`                 | `.reject(error)`                 |
 
 **Blocking and Yielding Semantics:**
 
@@ -232,10 +228,10 @@ Serial mode:
 
 **Error Handling and Termination:**
 
-- SDK errors: Must automatically abort iterator, preserve buffer state, store error in terminationError, enter terminated state, resolve pending next() with {done: true}
+- Consumer errors: Must automatically abort iterator, preserve buffer state, store error in terminationError, enter terminated state, resolve pending next() with {done: true}
 - onYield errors: Must automatically abort iterator, preserve buffer state, store error in terminationError, enter terminated state, resolve pending next() with {done: true}
 - Stored errors available via getState() and internal terminationError property for debugging
-- Lifecycle states: "active" = iterator started, "aborted" = clean shutdown from AbortSignal firing, "terminated" = error-forced shutdown from SDK/onYield errors
+- Lifecycle states: "active" = iterator started, "aborted" = clean shutdown from AbortSignal firing, "terminated" = error-forced shutdown from consumer/onYield errors
 - PromptBufferStateError must expose current state to distinguish intentional cancellation from unexpected failure
 - State enforcement: Must reject addPrompt(), onDataAvailable(), and restoreLastYield() calls once state is not `active` (i.e., `aborted` or `terminated`) by throwing `PromptBufferStateError` with current state metadata. clearBuffer() is allowed after abort/termination to enable memory cleanup.
 - Never swallow errors - always store for observability
@@ -245,16 +241,17 @@ Serial mode:
 **Abort and Cleanup:**
 
 - [Symbol.asyncIterator] accepts optional AbortSignal parameter
-- When AbortSignal fires, state must immediately transition to "aborted"
-- When AbortSignal fires, component must initiate iterator cleanup
-- Signal can be aborted before [Symbol.asyncIterator]() is called, which must block iteration initiation and initiate cleanUp process
+- When AbortSignal fires, state must immediately transition to "aborted" (unless it is already "terminated")
+- Iterator consumer may also trigger "abort" by calling `.return()` or `.throw()` on the iterator
+- When aborted, component must initiate iterator cleanup
+- Signal can be aborted before [Symbol.asyncIterator]() is called, which must initiate cleanUp process
 - Must handle signal firing multiple times safely (idempotent behavior)
 - Must retain state of buffered prompts when aborted (buffer array not cleared)
-- Must expose onCleanupComplete() method that returns `Promise<unknown>` - informational only, resolves with signal.reason when iterator cleanup finishes AND when any other additional resource cleanup finishes (callers don't need to wait for it)
+- Must expose onCleanupComplete() method that returns `Promise<unknown>` - informational only, resolves with `returnValue` when iterator cleanup finishes AND when any other additional resource cleanup finishes (callers don't need to wait for it)
 - Callers use clearBuffer() after abort/error if they want to free buffer memory
 - **Must NOT process buffer, execute onYield callback, or yield via next() after abort or termination** - all iterator operations must be blocked once state transitions to aborted or terminated
 - **Upon abort or termination, must immediately settle all pending promises:**
-  - Pending `next()` calls: Must resolve with `{done: true, value: <returnValue>}` where returnValue is signal.reason (abort) or undefined (termination)
+  - Pending `next()` calls: Must resolve with `{done: true, value: undefined}`
   - Pending `onDataAvailable()` calls on abort: Must reject with `PromptBufferAbortError` (signal.reason)
   - Pending `onDataAvailable()` calls on termination: Must reject with the termination error
   - **Critical**: Failure to settle all pending promises will cause external callers to hang forever waiting for data that will never arrive
@@ -313,8 +310,8 @@ The PromptBuffer class must include a reference design that demonstrates integra
 ## Success Criteria
 
 - **Concurrent addPrompt safety**: Test with 15 concurrent addPrompt calls from different async contexts with staggered timing - verify all 50 prompts buffered with no loss or corruption, maintaining arrival order (FIFO)
-- **Abort and state preservation under concurrent load**: Test AbortSignal firing during 15 concurrent addPrompt calls with staggered timing - verify all added prompts correctly accounted for in either buffer state or delivered to SDK, rejects all subsequent addPrompt calls.
-- **Yield sequence atomicity**: Test that the entire yield sequence (compute output → onYield → mutate buffer → SDK yield) is uninterruptible
+- **Abort and state preservation under concurrent load**: Test AbortSignal firing during 15 concurrent addPrompt calls with staggered timing - verify all added prompts correctly accounted for in either buffer state or delivered to consumer, rejects all subsequent addPrompt calls.
+- **Yield sequence atomicity**: Test that the entire yield sequence (compute output → onYield → mutate buffer → complete yield) is uninterruptible
   - verify buffer state remains unchanged if any step fails (processing fails, onYield throws), ensuring no data loss or corruption.
   - verify that atomicity takes precedence when AbortSignal fires during in-flight yield sequence and component subsequently completes in-flight atomic yield sequence, immediately transitions to "aborted" state and performs cleanup
 - **Yield recovery correctness**: Test restoreLastYield() functionality
@@ -342,7 +339,6 @@ The PromptBuffer class must include a reference design that demonstrates integra
 - **Terminated state consistency**
 - **Pending promise cleanup on abort/termination**
 - **Maintainability of complex async code**
-- **Providing two concrete classes while maintaining DRY code**
 - **Testing async code with timing dependencies**
 
 ## Dependencies
