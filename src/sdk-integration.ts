@@ -166,7 +166,7 @@ export class PromptBufferSDKExamples {
 
     // Signal completion so the AsyncIterator will finish
     // In real usage, this might be called when the conversation turn is complete
-    setTimeout(() => buffer.dispose(), 10);
+    setTimeout(() => buffer.dispose(), 100);
 
     // SDK consumes the buffer via AsyncIterable interface
     const response = await sdk.query(buffer);
@@ -201,7 +201,7 @@ export class PromptBufferSDKExamples {
     ]);
 
     // Signal completion for batch processing
-    setTimeout(() => buffer.dispose(), 10);
+    setTimeout(() => buffer.dispose(), 100);
 
     const response = await sdk.query(buffer);
 
@@ -325,7 +325,7 @@ export class PromptBufferSDKExamples {
     await Promise.all(concurrentAdds);
 
     // Signal completion after all prompts are added
-    setTimeout(() => buffer.dispose(), 10);
+    setTimeout(() => buffer.dispose(), 100);
 
     // Get the SDK response
     const response = await queryPromise;
