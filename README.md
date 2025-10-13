@@ -158,31 +158,75 @@ buffer.onCleanupComplete(): Promise<unknown>
 ### Claude Code SDK Integration
 
 ```typescript
-import { PromptBuffer, createSDKFormatOutput } from '@claude/prompt-buffer';
+import {
+  PromptBuffer,
+  ClaudeCodeSDK,
+  createClaudeCodeSDKFormatOutput,
+  PromptBufferSDKExamples
+} from '@claude/prompt-buffer';
 
-// SDK-compatible message format
-type SDKUserMessage = {
-  type: "user";
-  message: {
-    role: "user";
-    content: string;
-  };
-};
+// Real Claude Code SDK integration
+const sdk = new ClaudeCodeSDK({
+  model: 'claude-sonnet-4',
+  max_tokens: 4000
+});
 
-const buffer = new PromptBuffer<SDKUserMessage>({
+const buffer = new PromptBuffer({
   mode: 'batch',
   separator: '\n\n',
-  formatOutput: createSDKFormatOutput(),
-  maxOutputLength: 4000,
+  formatOutput: createClaudeCodeSDKFormatOutput(),
+  maxOutputLength: 8000,
   maxBufferLength: 20
 });
 
-// Use with Claude SDK
-const sdk = new Claude();
-for await (const message of buffer) {
-  const response = await sdk.query(message);
-  // Process response...
-}
+// Add prompts to buffer
+buffer.addPrompts([
+  { prompt: 'Context: I am working on a TypeScript project.' },
+  { prompt: 'Question: What are the best practices for async generators?' }
+]);
+
+// Signal completion and let SDK consume the AsyncIterable
+setTimeout(() => buffer.dispose(), 10);
+
+// SDK processes all prompts via AsyncIterable interface
+const response = await sdk.query(buffer);
+console.log(response.content);
+```
+
+#### SDK Integration Details
+
+The PromptBuffer provides AsyncIterable compatibility with Claude Code SDK through:
+
+1. **Real AsyncIterable Interface**: SDK consumes prompts via `for await (const message of buffer)`
+2. **Proper Completion Handling**: Call `buffer.dispose()` to signal iterator completion
+3. **FIFO Processing**: Prompts are delivered to SDK in arrival order
+4. **Mode Support**: Both serial (one-at-a-time) and batch (concatenated) modes work with SDK
+5. **Error Handling**: SDK receives proper error propagation and abort signals
+6. **Memory Safety**: Automatic cleanup and resource management
+
+#### Run Working Examples
+
+```bash
+# Run all SDK integration examples
+npx ts-node demo-sdk-integration.ts
+
+# Or use the provided examples
+import { PromptBufferSDKExamples } from '@claude/prompt-buffer';
+
+// Serial mode example
+const serialResult = await PromptBufferSDKExamples.serialModeExample();
+
+// Batch mode example
+const batchResult = await PromptBufferSDKExamples.batchModeExample();
+
+// Streaming example
+const streamResults = await PromptBufferSDKExamples.streamingExample();
+
+// Yield recovery example
+const recoveryResult = await PromptBufferSDKExamples.yieldRecoveryExample();
+
+// Concurrent operations example
+const concurrentResult = await PromptBufferSDKExamples.concurrentExample();
 ```
 
 ### Abort Handling
